@@ -1,4 +1,4 @@
-const { GoogleGenAI, Modality } = require('@google/genai');
+const { GoogleGenAI, Modality, ActivityHandling } = require('@google/genai');
 const { BrowserWindow, ipcMain } = require('electron');
 const { spawn } = require('child_process');
 const { saveDebugAudio } = require('../audioUtils');
@@ -47,6 +47,8 @@ module.exports.formatSpeakerResults = formatSpeakerResults;
 let systemAudioProc = null;
 let messageBuffer = '';
 let groqRequestStartedForTurn = false;
+let modelRespondedThisTurn = false;
+let forcedTranscription = '';
 
 const GROQ_MAX_COMPLETION_TOKENS = 16384;
 const GROQ_EMPTY_RESPONSE_MESSAGE =
@@ -687,6 +689,10 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                         sendFinalTranscriptionToGroq();
                     }
 
+                    if (message.serverContent?.modelTurn || message.serverContent?.outputTranscription?.text) {
+                        modelRespondedThisTurn = true;
+                    }
+
                     if (!hasGroqKey() && message.serverContent?.outputTranscription?.text) {
                         const isFirstChunk = messageBuffer === '';
                         messageBuffer += message.serverContent.outputTranscription.text;
@@ -694,16 +700,31 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                     }
 
                     if (message.serverContent?.generationComplete) {
-                        if (currentTranscription.trim() !== '') {
+                        const transcriptForSave = currentTranscription.trim() !== '' ? currentTranscription : forcedTranscription;
+                        if (transcriptForSave.trim() !== '') {
                             if (!hasGroqKey() && messageBuffer.trim() !== '') {
-                                saveConversationTurn(currentTranscription, messageBuffer);
+                                saveConversationTurn(transcriptForSave, messageBuffer);
                             }
                             currentTranscription = '';
+                            forcedTranscription = '';
                         }
                         messageBuffer = '';
                     }
 
                     if (message.serverContent?.turnComplete) {
+                        // Proactive audio often leaves the model silent. If a turn ended with a
+                        // transcript and no model output, send the transcript as text to force an answer.
+                        const unanswered = currentTranscription.trim();
+                        if (unanswered !== '' && !modelRespondedThisTurn && !hasGroqKey() && global.geminiSessionRef?.current) {
+                            forcedTranscription = unanswered;
+                            logTransportEvent('gemini.live.forced-prompt', { text: unanswered });
+                            sendTextTurn(
+                                global.geminiSessionRef.current,
+                                `The other person just said: "${unanswered}"\nRespond now with the suggested answer, following your instructions.`,
+                                'forced'
+                            ).catch(error => console.error('Failed to send forced prompt:', error));
+                        }
+                        modelRespondedThisTurn = false;
                         currentTranscription = '';
                         messageBuffer = '';
                         groqRequestStartedForTurn = false;
@@ -743,6 +764,9 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
             config: {
                 responseModalities: [Modality.AUDIO],
                 proactivity: { proactiveAudio: true },
+                // The call audio keeps streaming in, and Gemini's voice detection treats it as the user
+                // barging in, which cancels every answer before it starts. Never interrupt generation.
+                realtimeInputConfig: { activityHandling: ActivityHandling.NO_INTERRUPTION },
                 outputAudioTranscription: {},
                 tools: enabledTools,
                 // Enable speaker diarization
@@ -974,6 +998,19 @@ function stopMacOSAudioCapture() {
         console.log('Stopping SystemAudioDump...');
         systemAudioProc.kill('SIGTERM');
         systemAudioProc = null;
+    }
+}
+
+// Send text as an explicit, completed user turn. Plain realtime text is only answered once the
+// server's voice detection decides the audio has gone quiet, which never happens while the call
+// audio keeps streaming in, so typed questions would sit unanswered.
+async function sendTextTurn(session, text, source) {
+    logTransportEvent('client.text', { source, text });
+    try {
+        await session.sendClientContent({ turns: [{ role: 'user', parts: [{ text }] }], turnComplete: true });
+    } catch (error) {
+        logTransportEvent('client.text.error', { source, error: error.message });
+        throw error;
     }
 }
 
@@ -1241,7 +1278,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 sendToGroq(text.trim());
             }
 
-            await geminiSessionRef.current.sendRealtimeInput({ text: text.trim() });
+            await sendTextTurn(geminiSessionRef.current, text.trim(), 'typed');
             return { success: true };
         } catch (error) {
             console.error('Error sending text:', error);
